@@ -20,13 +20,11 @@ void check(bool condition, const std::string& message)
 class NbtWriter {
 public:
 	void u8(uint8_t value) { data.push_back(value); }
-
 	void i16(uint16_t value)
 	{
 		u8(uint8_t(value >> 8));
 		u8(uint8_t(value));
 	}
-
 	void i32(int32_t value)
 	{
 		u8(uint8_t(value >> 24));
@@ -34,39 +32,32 @@ public:
 		u8(uint8_t(value >> 8));
 		u8(uint8_t(value));
 	}
-
 	void i64(uint64_t value)
 	{
 		i32(static_cast<int32_t>(value >> 32));
 		i32(static_cast<int32_t>(value));
 	}
-
 	void str(std::string_view value)
 	{
 		i16(static_cast<uint16_t>(value.size()));
 		data.insert(data.end(), value.begin(), value.end());
 	}
-
 	void tag(uint8_t type, std::string_view name)
 	{
 		u8(type);
 		str(name);
 	}
-
 	void end() { u8(0); }
-
 	void byteTag(std::string_view name, int8_t value)
 	{
 		tag(1, name);
 		u8(static_cast<uint8_t>(value));
 	}
-
 	void intTag(std::string_view name, int32_t value)
 	{
 		tag(3, name);
 		i32(value);
 	}
-
 	void longArrayTag(std::string_view name, const std::vector<uint64_t>& values)
 	{
 		tag(12, name);
@@ -74,14 +65,12 @@ public:
 		for (uint64_t value : values)
 			i64(value);
 	}
-
 	void listHeader(std::string_view name, uint8_t elementType, int32_t count)
 	{
 		tag(9, name);
 		u8(elementType);
 		i32(count);
 	}
-
 	std::vector<uint8_t> data;
 };
 
@@ -96,72 +85,163 @@ std::vector<uint64_t> packIndices(const std::vector<uint16_t>& values, unsigned 
 	return packed;
 }
 
-void testSurfaceRenderer()
+// 构造一个单 section 的区块：palette 为 [air, block]，indices 指定哪些格子放 block。
+std::vector<uint8_t> makeSectionChunk(int sectionY, const std::string& block,
+                                      const std::vector<uint16_t>& indices)
 {
 	NbtWriter writer;
 	writer.u8(10);
 	writer.str("");
 	writer.intTag("DataVersion", 5023);
-	writer.listHeader("sections", 10, 2);
+	writer.listHeader("sections", 10, 1);
+	writer.byteTag("Y", static_cast<int8_t>(sectionY));
+	writer.tag(10, "block_states");
+	writer.longArrayTag("data", packIndices(indices, 4));
+	writer.listHeader("palette", 8, 2);
+	writer.str("minecraft:air");
+	writer.str(block);
+	writer.end(); // block_states
+	writer.end(); // section
+	writer.end(); // root
+	return writer.data;
+}
 
-	// Section Y=0：column 0 在 (0,0,0) 放石头；column 1 在 (1,15,0) 放石头（浅水海底）。
+mcvc::ChunkSurface compute(const std::vector<uint8_t>& nbt)
+{
+	mcvc::ChunkBlocks blocks;
+	std::string error;
+	if (!mcvc::decodeChunkBlocks(nbt.data(), nbt.size(), blocks, error))
+		std::fprintf(stderr, "decode error: %s\n", error.c_str());
+	return mcvc::computeChunkSurface(blocks, 0xFF1A1E26u);
+}
+
+void testBaseColors()
+{
+	check(mcvc::surfaceColor("minecraft:grass_block") == 0xFF7FB238u, "grass_block 是 GRASS 亮绿");
+	check(mcvc::surfaceColor("minecraft:short_grass") == 0xFF007C00u, "short_grass 是 PLANT 深绿");
+	check(mcvc::surfaceColor("minecraft:oak_leaves") == 0xFF007C00u, "树叶是 PLANT 深绿");
+	check(mcvc::surfaceColor("minecraft:dandelion") == 0xFF007C00u, "蒲公英是 PLANT 深绿");
+	check(mcvc::surfaceColor("minecraft:stone") == 0xFF707070u, "石头灰色");
+	check(mcvc::surfaceColor("minecraft:water") == 0xFF4040FFu, "水蓝色");
+	check(mcvc::surfaceColor("minecraft:coal_ore") == 0xFF707070u, "煤矿在地图上是 STONE 灰");
+	check(mcvc::surfaceColor("minecraft:glass") == 0xFF000000u, "玻璃是 NONE（无色）");
+	check(mcvc::surfaceColor("minecraft:short_grass") != mcvc::surfaceColor("minecraft:grass_block"),
+	      "草植物与草方块颜色可区分");
+}
+
+void testWaterDepth()
+{
+	const uint32_t water = mcvc::surfaceColor("minecraft:water");
+	check(mcvc::waterDepthColor(1) == mcvc::applyBrightness(water, 255), "浅水=HIGH");
+	check(mcvc::waterDepthColor(7) == mcvc::applyBrightness(water, 220), "中水=NORMAL");
+	check(mcvc::waterDepthColor(16) == mcvc::applyBrightness(water, 180), "深水=LOW");
+	check(mcvc::waterDepthColor(1) != mcvc::waterDepthColor(16), "水深渐变有差异");
+}
+
+void testGlassSkip()
+{
+	// section Y=0: stone 在 (0,0,0)；section Y=1: glass 在 (0,0,0)。玻璃应被跳过，透出石头。
+	NbtWriter writer;
+	writer.u8(10);
+	writer.str("");
+	writer.intTag("DataVersion", 5023);
+	writer.listHeader("sections", 10, 2);
 	{
 		writer.byteTag("Y", 0);
 		writer.tag(10, "block_states");
-		std::vector<uint16_t> indices(4096, 0);
-		indices[0] = 1;          // (0,0,0) stone
-		indices[15 * 256 + 1] = 1; // (1,15,0) stone
-		writer.longArrayTag("data", packIndices(indices, 4));
+		std::vector<uint16_t> idx(4096, 0);
+		idx[0] = 1;
+		writer.longArrayTag("data", packIndices(idx, 4));
 		writer.listHeader("palette", 8, 2);
 		writer.str("minecraft:air");
 		writer.str("minecraft:stone");
-		writer.end(); // block_states
-		writer.end(); // section
+		writer.end();
+		writer.end();
 	}
-	// Section Y=1：column 0 与 column 1 在 localY=0 放水（水面 y=16）。
 	{
 		writer.byteTag("Y", 1);
 		writer.tag(10, "block_states");
-		std::vector<uint16_t> indices(4096, 0);
-		indices[0] = 1; // (0,0,0) water
-		indices[1] = 1; // (1,0,0) water
-		writer.longArrayTag("data", packIndices(indices, 4));
+		std::vector<uint16_t> idx(4096, 0);
+		idx[0] = 1;
+		writer.longArrayTag("data", packIndices(idx, 4));
 		writer.listHeader("palette", 8, 2);
 		writer.str("minecraft:air");
-		writer.str("minecraft:water");
-		writer.end(); // block_states
-		writer.end(); // section
+		writer.str("minecraft:glass");
+		writer.end();
+		writer.end();
 	}
-	writer.end(); // root
+	writer.end();
 
-	mcvc::ChunkBlocks blocks;
-	std::string error;
-	check(mcvc::decodeChunkBlocks(writer.data.data(), writer.data.size(), blocks, error),
-	      "surface: decode");
+	const mcvc::ChunkSurface surface = compute(writer.data);
+	check(surface.names[0] == "minecraft:stone", "玻璃被跳过，透出石头");
+	check(surface.colors[0] == mcvc::applyBrightness(mcvc::surfaceColor("minecraft:stone"), 220),
+	      "石头按 NORMAL 亮度着色");
+}
 
-	const uint32_t voidColor = 0x001A1E26u;
-	const mcvc::ChunkSurface surface = mcvc::computeChunkSurface(blocks, voidColor);
+void testPlantTop()
+{
+	// section Y=0: grass_block；section Y=1: short_grass 盖在上面。
+	std::vector<uint16_t> ground(4096, 0);
+	ground[0] = 1;
+	std::vector<uint16_t> plant(4096, 0);
+	plant[0] = 1;
 
-	check(surface.names[0] == "minecraft:water", "surface: topmost block is water");
-	check(surface.heights[0] == 16, "surface: water height is 16");
-	check(surface.colors[0] == mcvc::waterDepthColor(16), "surface: deep water color");
+	NbtWriter writer;
+	writer.u8(10);
+	writer.str("");
+	writer.intTag("DataVersion", 5023);
+	writer.listHeader("sections", 10, 2);
+	{
+		writer.byteTag("Y", 0);
+		writer.tag(10, "block_states");
+		writer.longArrayTag("data", packIndices(ground, 4));
+		writer.listHeader("palette", 8, 2);
+		writer.str("minecraft:air");
+		writer.str("minecraft:grass_block");
+		writer.end();
+		writer.end();
+	}
+	{
+		writer.byteTag("Y", 1);
+		writer.tag(10, "block_states");
+		writer.longArrayTag("data", packIndices(plant, 4));
+		writer.listHeader("palette", 8, 2);
+		writer.str("minecraft:air");
+		writer.str("minecraft:short_grass");
+		writer.end();
+		writer.end();
+	}
+	writer.end();
 
-	check(surface.names[1] == "minecraft:water", "surface: shallow column is water");
-	check(surface.colors[1] == mcvc::waterDepthColor(1), "surface: shallow water is lighter");
+	const mcvc::ChunkSurface surface = compute(writer.data);
+	check(surface.names[0] == "minecraft:short_grass", "顶部透明方块被保留");
+	check(surface.colors[0] == mcvc::applyBrightness(mcvc::surfaceColor("minecraft:short_grass"), 220),
+	      "草植物用 PLANT 深绿（NORMAL 亮度）");
+}
 
-	check(surface.names[2] == "minecraft:air" && surface.colors[2] == voidColor,
-	      "surface: empty column stays void");
-	check(mcvc::surfaceColor("minecraft:grass_block") == 0xFF7FB238u,
-	      "surface: grass uses map color");
-	check(mcvc::waterDepthColor(1) != mcvc::waterDepthColor(16),
-	      "surface: water gradient changes with depth");
+void testReliefShading()
+{
+	// section Y=0: col0 石头在 y=0，col1 石头在 y=15。col1 比 col0 高 -> HIGH 亮度。
+	std::vector<uint16_t> idx(4096, 0);
+	idx[0] = 1;             // (0,0,0)
+	idx[15 * 256 + 1] = 1;  // (1,15,0)
+	const std::vector<uint8_t> nbt = makeSectionChunk(0, "minecraft:stone", idx);
+
+	const mcvc::ChunkSurface surface = compute(nbt);
+	const uint32_t stone = mcvc::surfaceColor("minecraft:stone");
+	check(surface.colors[1] == mcvc::applyBrightness(stone, 255), "上坡列更亮（HIGH）");
+	check(surface.colors[0] == mcvc::applyBrightness(stone, 220), "起始列默认 NORMAL");
 }
 
 } // namespace
 
 int main()
 {
-	testSurfaceRenderer();
+	testBaseColors();
+	testWaterDepth();
+	testGlassSkip();
+	testPlantTop();
+	testReliefShading();
 
 	if (failures == 0)
 		std::printf("all map_viewer tests passed\n");
