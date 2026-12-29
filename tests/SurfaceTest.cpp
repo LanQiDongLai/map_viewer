@@ -104,11 +104,13 @@ void testSurfaceRenderer()
 	writer.intTag("DataVersion", 5023);
 	writer.listHeader("sections", 10, 2);
 
+	// Section Y=0：column 0 在 (0,0,0) 放石头；column 1 在 (1,15,0) 放石头（浅水海底）。
 	{
 		writer.byteTag("Y", 0);
 		writer.tag(10, "block_states");
 		std::vector<uint16_t> indices(4096, 0);
-		indices[0] = 1;
+		indices[0] = 1;          // (0,0,0) stone
+		indices[15 * 256 + 1] = 1; // (1,15,0) stone
 		writer.longArrayTag("data", packIndices(indices, 4));
 		writer.listHeader("palette", 8, 2);
 		writer.str("minecraft:air");
@@ -116,11 +118,13 @@ void testSurfaceRenderer()
 		writer.end(); // block_states
 		writer.end(); // section
 	}
+	// Section Y=1：column 0 与 column 1 在 localY=0 放水（水面 y=16）。
 	{
 		writer.byteTag("Y", 1);
 		writer.tag(10, "block_states");
 		std::vector<uint16_t> indices(4096, 0);
-		indices[0] = 1;
+		indices[0] = 1; // (0,0,0) water
+		indices[1] = 1; // (1,0,0) water
 		writer.longArrayTag("data", packIndices(indices, 4));
 		writer.listHeader("palette", 8, 2);
 		writer.str("minecraft:air");
@@ -140,11 +144,17 @@ void testSurfaceRenderer()
 
 	check(surface.names[0] == "minecraft:water", "surface: topmost block is water");
 	check(surface.heights[0] == 16, "surface: water height is 16");
-	check(surface.colors[0] == mcvc::surfaceColor("minecraft:water"), "surface: water color");
-	check(surface.names[1] == "minecraft:air" && surface.colors[1] == voidColor,
+	check(surface.colors[0] == mcvc::waterDepthColor(16), "surface: deep water color");
+
+	check(surface.names[1] == "minecraft:water", "surface: shallow column is water");
+	check(surface.colors[1] == mcvc::waterDepthColor(1), "surface: shallow water is lighter");
+
+	check(surface.names[2] == "minecraft:air" && surface.colors[2] == voidColor,
 	      "surface: empty column stays void");
-	check(mcvc::surfaceColor("minecraft:grass_block") == 0xFF7BB04Au,
-	      "surface: known block color");
+	check(mcvc::surfaceColor("minecraft:grass_block") == 0xFF7FB238u,
+	      "surface: grass uses map color");
+	check(mcvc::waterDepthColor(1) != mcvc::waterDepthColor(16),
+	      "surface: water gradient changes with depth");
 }
 
 } // namespace

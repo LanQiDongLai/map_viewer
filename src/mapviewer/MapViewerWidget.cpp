@@ -14,7 +14,7 @@
 
 namespace {
 
-constexpr uint32_t kVoidColor = 0x001A1E26;
+constexpr uint32_t kVoidColor = 0xFF1A1E26; // 不透明深蓝灰（虚空/未生成区域）
 constexpr uint32_t kMaxZoom = 32;
 
 int floorDiv(int value, int divisor)
