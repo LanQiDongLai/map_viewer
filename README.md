@@ -1,0 +1,28 @@
+# mcvc_map_viewer —— 基于 Qt 的 2D 俯视地图查看器
+
+读取 Minecraft 存档（解析由 [save_parser](../save_parser) 提供），渲染 2D 俯视地图。
+
+## 构建
+
+```bash
+cmake -S . -B build        # 需要 ../save_parser（或 -DMCVC_SAVEPARSER_DIR=...）
+cmake --build build -j
+```
+
+## 使用
+
+```bash
+./build/mcvc_map_viewer                    # 默认打开 ./saves 或 $MCVC_SAVE
+MCVC_SAVE=/path/to/world ./build/mcvc_map_viewer
+```
+
+- 滚轮缩放（1～32 倍）、左键拖拽平移、悬停显示方块坐标与名称
+- 「文件 → 打开存档…」切换存档
+- 渲染规则：每列取最高非空气方块，按方块类型着色
+- 无头导出：`MCVC_SCREENSHOT=/tmp/map.png QT_QPA_PLATFORM=offscreen ./build/mcvc_map_viewer`
+
+## 测试
+
+```bash
+ctest --test-dir build --output-on-failure
+```
