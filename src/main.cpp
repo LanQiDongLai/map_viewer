@@ -12,6 +12,7 @@
 #include <QStatusBar>
 
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <thread>
@@ -67,7 +68,7 @@ int main(int argc, char* argv[])
 	// 便于无头验证/导出：设置 MCVC_SCREENSHOT=/path/out.png 时，渲染一帧后保存并退出。
 	const char* screenshot = std::getenv("MCVC_SCREENSHOT");
 	if (screenshot && *screenshot) {
-		// 可选：MCVC_ZOOM（缩放倍数）、MCVC_CENTER（"x,z" 中心方块坐标）。
+		// 可选：MCVC_ZOOM（缩放倍数）、MCVC_CENTER（"x,z" 中心方块坐标）、MCVC_CACHE（缓存上限）。
 		if (const char* zenv = std::getenv("MCVC_ZOOM"))
 			viewer->setZoom(std::atof(zenv));
 		if (const char* cenv = std::getenv("MCVC_CENTER")) {
@@ -75,6 +76,23 @@ int main(int argc, char* argv[])
 			const int comma = center.indexOf(',');
 			if (comma > 0)
 				viewer->centerOn(center.left(comma).toInt(), center.mid(comma + 1).toInt());
+		}
+		if (const char* cacheEnv = std::getenv("MCVC_CACHE"))
+			viewer->setMaxChunks(static_cast<size_t>(std::atoi(cacheEnv)));
+		// 可选：MCVC_PAN="x,z;x,z;..." 依次平移并等每帧加载完（验证视野外剪枝与缓存淘汰）。
+		if (const char* panEnv = std::getenv("MCVC_PAN")) {
+			for (const QString& part : QString::fromUtf8(panEnv).split(';', Qt::SkipEmptyParts)) {
+				const int comma = part.indexOf(',');
+				if (comma > 0)
+					viewer->centerOn(part.left(comma).toInt(), part.mid(comma + 1).toInt());
+				app.processEvents();
+				for (int i = 0; i < 1200 && viewer->pendingChunkCount() > 0; ++i) {
+					app.processEvents();
+					std::this_thread::sleep_for(std::chrono::milliseconds(10));
+				}
+			}
+			std::fprintf(stderr, "平移结束：已缓存 %zu 块，待加载 %zu\n",
+			             viewer->cachedChunkCount(), viewer->pendingChunkCount());
 		}
 		// 先触发首次绘制并请求区块，再等待后台加载（最多 12 秒）。
 		app.processEvents();

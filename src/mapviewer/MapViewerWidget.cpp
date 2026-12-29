@@ -258,13 +258,47 @@ MapViewerWidget::ChunkEntryPtr MapViewerWidget::ensureChunk(int chunkX, int chun
 		}
 		chunkCache_[key] = entry;
 		chunkLru_.push_front(key);
+		// 超出上限时从最久未用开始淘汰，但跳过当前视野内的区块（视野优先于上限，
+		// 否则最小缩放且视野 > 上限时会陷入「解出即被淘汰、又重解」的死循环）。
 		while (chunkLru_.size() > maxChunks_) {
-			const uint64_t victim = chunkLru_.back();
-			chunkLru_.pop_back();
-			chunkCache_.erase(victim);
+			bool evicted = false;
+			for (auto fit = chunkLru_.end(); fit != chunkLru_.begin();) {
+				--fit;
+				const uint64_t victim = *fit;
+				const int cx = int(int32_t(victim >> 32));
+				const int cz = int(int32_t(victim & 0xFFFFFFFFu));
+				if (cx >= visX0_ && cx <= visX1_ && cz >= visZ0_ && cz <= visZ1_)
+					continue; // 视野内：保留
+				chunkCache_.erase(victim);
+				chunkLru_.erase(fit);
+				evicted = true;
+				break;
+			}
+			if (!evicted)
+				break; // 剩余都在视野内，停止淘汰
 		}
 	}
 	return entry;
+}
+
+void MapViewerWidget::pruneOffscreenRequestsLocked(int cx0, int cx1, int cz0, int cz1)
+{
+	// 视野变化后，丢弃「还在排队、但已不在可视范围（含缓冲圈）」的请求，
+	// 让后台线程只解码当前屏幕真正需要的区块。
+	const int x0 = cx0 - kPruneMarginChunks;
+	const int x1 = cx1 + kPruneMarginChunks;
+	const int z0 = cz0 - kPruneMarginChunks;
+	const int z1 = cz1 + kPruneMarginChunks;
+
+	auto it = std::remove_if(
+	    chunkRequests_.begin(), chunkRequests_.end(),
+	    [&](const std::pair<int, int>& c) {
+		    if (c.first >= x0 && c.first <= x1 && c.second >= z0 && c.second <= z1)
+			    return false; // 仍在视野内（含缓冲），保留
+		    chunkInFlight_.erase(chunkKey(c.first, c.second));
+		    return true;
+	    });
+	chunkRequests_.erase(it, chunkRequests_.end());
 }
 
 std::pair<int, int> MapViewerWidget::popBestChunkLocked()
@@ -316,6 +350,12 @@ size_t MapViewerWidget::pendingChunkCount() const
 	return chunkRequests_.size() + chunkInFlight_.size();
 }
 
+size_t MapViewerWidget::cachedChunkCount() const
+{
+	std::lock_guard<std::mutex> lock(mtx_);
+	return chunkCache_.size();
+}
+
 std::string MapViewerWidget::blockNameAt(int blockX, int blockZ)
 {
 	if (!hasWorld())
@@ -357,6 +397,11 @@ void MapViewerWidget::paintEvent(QPaintEvent*)
 		std::lock_guard<std::mutex> lock(mtx_);
 		workerCx_ = centerX_;
 		workerCz_ = centerZ_;
+		visX0_ = cx0 - kPruneMarginChunks;
+		visX1_ = cx1 + kPruneMarginChunks;
+		visZ0_ = cz0 - kPruneMarginChunks;
+		visZ1_ = cz1 + kPruneMarginChunks;
+		pruneOffscreenRequestsLocked(cx0, cx1, cz0, cz1);
 	}
 
 	bool anyMissing = false;
@@ -432,9 +477,14 @@ void MapViewerWidget::paintEvent(QPaintEvent*)
 		spinnerTimer_->stop();
 
 	// 调试信息（测试用，确认后可移除）。
-	const QString hud = QStringLiteral("缩放 %1x  区块待加载 %2")
+	const size_t cached = [this] {
+		std::lock_guard<std::mutex> lock(mtx_);
+		return chunkCache_.size();
+	}();
+	const QString hud = QStringLiteral("缩放 %1x  待加载 %2  已缓存 %3")
 	                        .arg(zoom_, 0, 'f', 3)
-	                        .arg(pendingChunkCount());
+	                        .arg(pendingChunkCount())
+	                        .arg(cached);
 	painter.setPen(Qt::black);
 	painter.drawText(QPointF(9, height - 14), hud);
 	painter.setPen(Qt::yellow);

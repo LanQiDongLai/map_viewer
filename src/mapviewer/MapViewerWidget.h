@@ -44,6 +44,10 @@ public:
 
 	// 尚未完成的后台区块数。
 	size_t pendingChunkCount() const;
+	// 当前已缓存（最近访问）的区块数。
+	size_t cachedChunkCount() const;
+	// 设置最近访问缓存上限（超出且不在视野内时淘汰）。
+	void setMaxChunks(size_t n) { maxChunks_ = n; }
 
 signals:
 	void hovered(int blockX, int blockZ);
@@ -66,6 +70,8 @@ private:
 	static constexpr double kMinZoom = 1.0 / 16.0;
 	static constexpr double kMaxZoom = 16.0;
 	static constexpr uint32_t kVoidColor = 0xFF1A1E26;
+	// 剪枝时在可视范围外保留的缓冲圈（区块数），避免拖动时边缘区块被反复取消/重入队。
+	static constexpr int kPruneMarginChunks = 2;
 
 	ChunkEntryPtr ensureChunk(int chunkX, int chunkZ);
 	static std::shared_ptr<mcvc::ChunkSurface> voidSurface();
@@ -76,6 +82,7 @@ private:
 	void workerLoop();
 	std::pair<int, int> popBestChunkLocked();
 	void clearCachesLocked();
+	void pruneOffscreenRequestsLocked(int cx0, int cx1, int cz0, int cz1);
 	uint64_t chunkKey(int cx, int cz) const;
 
 	std::filesystem::path regionDir_;
@@ -95,10 +102,12 @@ private:
 
 	std::vector<std::pair<int, int>> allChunks_; // 全部已生成区块（区块坐标）
 	std::vector<std::pair<int, int>> chunkRequests_;
+	// 当前可视区块范围（含缓冲圈），用于淘汰时保护视野内区块不被丢弃。
+	int visX0_ = 0, visX1_ = 0, visZ0_ = 0, visZ1_ = 0;
 	std::unordered_map<uint64_t, bool> chunkInFlight_;
 	std::unordered_map<uint64_t, ChunkEntryPtr> chunkCache_;
 	std::list<uint64_t> chunkLru_;
-	size_t maxChunks_ = 8192;
+	size_t maxChunks_ = 4096; // 最近访问缓存上限（超出丢弃，约 40MB）
 
 	std::unordered_map<uint64_t, std::vector<mcvc::ChunkEntry>> regionChunks_;
 	std::unordered_map<uint64_t, bool> regionKnown_;
