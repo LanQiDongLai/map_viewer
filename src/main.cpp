@@ -11,8 +11,10 @@
 #include <QPixmap>
 #include <QStatusBar>
 
+#include <chrono>
 #include <cstdlib>
 #include <string>
+#include <thread>
 
 int main(int argc, char* argv[])
 {
@@ -65,6 +67,12 @@ int main(int argc, char* argv[])
 	// 便于无头验证/导出：设置 MCVC_SCREENSHOT=/path/out.png 时，渲染一帧后保存并退出。
 	const char* screenshot = std::getenv("MCVC_SCREENSHOT");
 	if (screenshot && *screenshot) {
+		// 先触发首次绘制并请求瓦片，再等待后台加载（最多 8 秒）。
+		app.processEvents();
+		for (int i = 0; i < 800 && viewer->pendingTileCount() > 0; ++i) {
+			app.processEvents();
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
 		app.processEvents();
 		const QImage image = window.grab().toImage();
 		image.save(QString::fromUtf8(screenshot));

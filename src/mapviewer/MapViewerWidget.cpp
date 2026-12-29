@@ -4,18 +4,15 @@
 #include "core/region_io.h"
 
 #include <QColor>
-#include <QImage>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QWheelEvent>
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace {
-
-constexpr uint32_t kVoidColor = 0xFF1A1E26; // 不透明深蓝灰（虚空/未生成区域）
-constexpr uint32_t kMaxZoom = 32;
 
 int floorDiv(int value, int divisor)
 {
@@ -45,9 +42,49 @@ MapViewerWidget::MapViewerWidget(QWidget* parent)
 {
 	setMouseTracking(true);
 	setFocusPolicy(Qt::StrongFocus);
+
+	readyCallback_ = [this] {
+		QMetaObject::invokeMethod(this, [this] { update(); }, Qt::QueuedConnection);
+	};
+
+	worker_ = std::thread(&MapViewerWidget::workerLoop, this);
 }
 
-MapViewerWidget::~MapViewerWidget() = default;
+MapViewerWidget::~MapViewerWidget()
+{
+	{
+		std::lock_guard<std::mutex> lock(mtx_);
+		shutdown_ = true;
+	}
+	cv_.notify_all();
+	if (worker_.joinable())
+		worker_.join();
+}
+
+uint64_t MapViewerWidget::chunkKey(int cx, int cz) const
+{
+	return pairKey(cx, cz);
+}
+
+void MapViewerWidget::clearCachesLocked()
+{
+	requests_.clear();
+	inFlight_.clear();
+	tileCache_.clear();
+	tileLru_.clear();
+	chunkCache_.clear();
+	chunkLru_.clear();
+	regionChunks_.clear();
+	regionKnown_.clear();
+}
+
+int MapViewerWidget::lodForZoom(double z) const
+{
+	if (z >= 1.0)
+		return 0;
+	const int lod = static_cast<int>(std::round(std::log2(1.0 / z)));
+	return std::clamp(lod, 0, kMaxLod);
+}
 
 bool MapViewerWidget::setWorld(const std::filesystem::path& worldRoot, std::string* error)
 {
@@ -69,10 +106,14 @@ bool MapViewerWidget::setWorld(const std::filesystem::path& worldRoot, std::stri
 	if (!chosen)
 		chosen = &dimensions.front();
 
-	regionDir_ = chosen->regionDir;
-	clearCache();
+	{
+		std::lock_guard<std::mutex> lock(mtx_);
+		regionDir_ = chosen->regionDir;
+		clearCachesLocked();
+	}
 	centerX_ = 0.0;
 	centerZ_ = 0.0;
+	zoom_ = 2.0;
 	update();
 	return true;
 }
@@ -84,66 +125,214 @@ void MapViewerWidget::centerOn(int blockX, int blockZ)
 	update();
 }
 
-void MapViewerWidget::clearCache()
+std::shared_ptr<mcvc::ChunkSurface> MapViewerWidget::chunkSurface(int chunkX, int chunkZ)
 {
-	cache_.clear();
-	lru_.clear();
-}
-
-std::shared_ptr<mcvc::ChunkSurface> MapViewerWidget::chunkMap(int chunkX, int chunkZ)
-{
-	const uint64_t key = pairKey(chunkX, chunkZ);
-	const auto it = cache_.find(key);
-	if (it != cache_.end()) {
-		lru_.splice(lru_.begin(), lru_, it->second.second);
-		return it->second.first;
+	const uint64_t key = chunkKey(chunkX, chunkZ);
+	{
+		std::lock_guard<std::mutex> lock(mtx_);
+		const auto it = chunkCache_.find(key);
+		if (it != chunkCache_.end()) {
+			chunkLru_.remove(key);
+			chunkLru_.push_front(key);
+			return it->second;
+		}
 	}
-
-	auto surface = renderChunk(chunkX, chunkZ);
-	lru_.push_front(key);
-	cache_[key] = {surface, lru_.begin()};
-	if (cache_.size() > maxChunks_) {
-		const uint64_t victim = lru_.back();
-		lru_.pop_back();
-		cache_.erase(victim);
-	}
-	return surface;
-}
-
-std::shared_ptr<mcvc::ChunkSurface> MapViewerWidget::renderChunk(int chunkX, int chunkZ)
-{
-	auto surface = std::make_shared<mcvc::ChunkSurface>();
-	surface->colors.fill(kVoidColor);
-	surface->heights.fill(-32000);
-	surface->names.fill("minecraft:air");
 
 	const int regionX = floorDiv(chunkX, 32);
 	const int regionZ = floorDiv(chunkZ, 32);
-	const std::filesystem::path regionFile =
-	    regionDir_ / mcvc::regionFileName(regionX, regionZ);
+	const int localX = floorMod(chunkX, 32);
+	const int localZ = floorMod(chunkZ, 32);
 
-	std::vector<uint8_t> nbt;
-	std::string error;
-	if (!mcvc::readChunk(regionFile, floorMod(chunkX, 32), floorMod(chunkZ, 32), nbt, error))
-		return surface;
-	if (nbt.empty())
-		return surface;
+	// 虚空区块：不读盘，直接返回共享的虚空表面。
+	if (!chunkExistsInRegion(regionX, regionZ, localX, localZ)) {
+		static const SurfacePtr kVoidSurface = [] {
+			auto s = std::make_shared<Surface>();
+			s->colors.fill(kVoidColor);
+			s->heights.fill(-32000);
+			s->names.fill("minecraft:air");
+			return s;
+		}();
+		return kVoidSurface;
+	}
 
-	mcvc::ChunkBlocks blocks;
-	if (!mcvc::decodeChunkBlocks(nbt.data(), nbt.size(), blocks, error))
-		return surface;
+	std::filesystem::path regionDir;
+	{
+		std::lock_guard<std::mutex> lock(mtx_);
+		regionDir = regionDir_;
+	}
+	auto surface = std::make_shared<Surface>();
+	surface->colors.fill(kVoidColor);
+	surface->heights.fill(-32000);
+	surface->names.fill("minecraft:air");
+	if (!regionDir.empty()) {
+		const std::filesystem::path regionFile = regionDir / mcvc::regionFileName(regionX, regionZ);
+		std::vector<uint8_t> nbt;
+		std::string error;
+		if (mcvc::readChunk(regionFile, localX, localZ, nbt, error) && !nbt.empty()) {
+			mcvc::ChunkBlocks blocks;
+			if (mcvc::decodeChunkBlocks(nbt.data(), nbt.size(), blocks, error))
+				*surface = mcvc::computeChunkSurface(blocks, kVoidColor);
+		}
+	}
 
-	*surface = mcvc::computeChunkSurface(blocks, kVoidColor);
+	{
+		std::lock_guard<std::mutex> lock(mtx_);
+		chunkCache_[key] = surface;
+		chunkLru_.push_front(key);
+		while (chunkLru_.size() > maxChunks_) {
+			const uint64_t victim = chunkLru_.back();
+			chunkLru_.pop_back();
+			chunkCache_.erase(victim);
+		}
+	}
 	return surface;
+}
+
+bool MapViewerWidget::chunkExistsInRegion(int regionX, int regionZ, int localX, int localZ)
+{
+	const uint64_t rkey = pairKey(regionX, regionZ);
+	{
+		std::lock_guard<std::mutex> lock(mtx_);
+		const auto it = regionKnown_.find(rkey);
+		if (it != regionKnown_.end()) {
+			for (const mcvc::ChunkEntry& entry : regionChunks_[rkey]) {
+				if (entry.localX == localX && entry.localZ == localZ)
+					return true;
+			}
+			return false;
+		}
+	}
+
+	std::filesystem::path regionDir;
+	{
+		std::lock_guard<std::mutex> lock(mtx_);
+		regionDir = regionDir_;
+	}
+	std::vector<mcvc::ChunkEntry> entries;
+	std::string error;
+	mcvc::listRegionChunkEntries(regionDir / mcvc::regionFileName(regionX, regionZ), entries, error);
+
+	bool exists = false;
+	{
+		std::lock_guard<std::mutex> lock(mtx_);
+		regionChunks_[rkey] = std::move(entries);
+		regionKnown_[rkey] = true;
+		for (const mcvc::ChunkEntry& entry : regionChunks_[rkey]) {
+			if (entry.localX == localX && entry.localZ == localZ)
+				exists = true;
+		}
+	}
+	return exists;
+}
+
+std::shared_ptr<QImage> MapViewerWidget::tileImage(int lod, int tx, int ty)
+{
+	const TileKey key{lod, tx, ty};
+	{
+		std::lock_guard<std::mutex> lock(mtx_);
+		const auto it = tileCache_.find(key);
+		if (it != tileCache_.end()) {
+			tileLru_.remove(key);
+			tileLru_.push_front(key);
+			return it->second;
+		}
+		if (!inFlight_.count(key)) {
+			inFlight_[key] = true;
+			requests_.push_back(key);
+		}
+	}
+	return nullptr;
+}
+
+std::shared_ptr<QImage> MapViewerWidget::computeTile(int lod, int tx, int ty)
+{
+	auto image = std::make_shared<QImage>(kTileSize, kTileSize, QImage::Format_RGB32);
+
+	const int step = 1 << lod; // 每个瓦片像素代表的方块数
+	const int originX = tx * kTileSize * step;
+	const int originZ = ty * kTileSize * step;
+
+	for (int py = 0; py < kTileSize; ++py) {
+		const int blockZ = originZ + py * step;
+		const int chunkZ = floorDiv(blockZ, 16);
+		const size_t rowBase = size_t(floorMod(blockZ, 16)) * 16;
+		QRgb* line = reinterpret_cast<QRgb*>(image->scanLine(py));
+		for (int px = 0; px < kTileSize; ++px) {
+			const int blockX = originX + px * step;
+			const int chunkX = floorDiv(blockX, 16);
+			const auto surface = chunkSurface(chunkX, chunkZ);
+			line[px] = surface->colors[rowBase + size_t(floorMod(blockX, 16))];
+		}
+	}
+	return image;
+}
+
+MapViewerWidget::TileKey MapViewerWidget::popBestLocked()
+{
+	size_t best = 0;
+	double bestScore = std::numeric_limits<double>::infinity();
+	for (size_t i = 0; i < requests_.size(); ++i) {
+		const TileKey& k = requests_[i];
+		const double tileBlocks = double(kTileSize) * double(uint64_t(1) << k.lod);
+		const double cx = (double(k.tx) + 0.5) * tileBlocks;
+		const double cz = (double(k.ty) + 0.5) * tileBlocks;
+		const double dx = cx - workerCx_;
+		const double dz = cz - workerCz_;
+		// 块空间距离越小越优先：低 LOD 的小瓦片离中心更近，天然先算。
+		const double score = dx * dx + dz * dz;
+		if (score < bestScore) {
+			bestScore = score;
+			best = i;
+		}
+	}
+	const TileKey key = requests_[best];
+	requests_.erase(requests_.begin() + static_cast<std::ptrdiff_t>(best));
+	return key;
+}
+
+void MapViewerWidget::workerLoop()
+{
+	for (;;) {
+		TileKey job;
+		{
+			std::unique_lock<std::mutex> lock(mtx_);
+			cv_.wait(lock, [this] { return shutdown_ || !requests_.empty(); });
+			if (shutdown_)
+				return;
+			job = popBestLocked();
+		}
+
+		TilePtr image = computeTile(job.lod, job.tx, job.ty);
+
+		{
+			std::lock_guard<std::mutex> lock(mtx_);
+			tileCache_[job] = image;
+			inFlight_.erase(job);
+			tileLru_.push_front(job);
+			while (tileLru_.size() > maxTiles_) {
+				const TileKey victim = tileLru_.back();
+				tileLru_.pop_back();
+				if (!inFlight_.count(victim))
+					tileCache_.erase(victim);
+			}
+		}
+		readyCallback_();
+		cv_.notify_all();
+	}
+}
+
+size_t MapViewerWidget::pendingTileCount() const
+{
+	std::lock_guard<std::mutex> lock(mtx_);
+	return requests_.size() + inFlight_.size();
 }
 
 std::string MapViewerWidget::blockNameAt(int blockX, int blockZ)
 {
 	if (!hasWorld())
 		return {};
-	const auto surface = chunkMap(floorDiv(blockX, 16), floorDiv(blockZ, 16));
-	const size_t column =
-	    size_t(floorMod(blockZ, 16)) * 16 + size_t(floorMod(blockX, 16));
+	const auto surface = chunkSurface(floorDiv(blockX, 16), floorDiv(blockZ, 16));
+	const size_t column = size_t(floorMod(blockZ, 16)) * 16 + size_t(floorMod(blockX, 16));
 	return surface->names[column];
 }
 
@@ -159,33 +348,55 @@ void MapViewerWidget::paintEvent(QPaintEvent*)
 		return;
 	}
 
-	const int z = std::max(1, zoom_);
 	const int width = this->width();
 	const int height = this->height();
 	if (width <= 0 || height <= 0)
 		return;
 
-	QImage image(width, height, QImage::Format_RGB32);
+	const double z = zoom_;
+	const int lod = lodForZoom(z);
+	const double tileBlocks = double(kTileSize) * double(uint64_t(1) << lod);
 
-	const int blocksW = width / z + 2;
-	const int blocksH = height / z + 2;
-	const double startX = centerX_ - blocksW / 2.0;
-	const double startZ = centerZ_ - blocksH / 2.0;
+	const double viewLeft = centerX_ - double(width) / (2.0 * z);
+	const double viewTop = centerZ_ - double(height) / (2.0 * z);
+	const double viewRight = centerX_ + double(width) / (2.0 * z);
+	const double viewBottom = centerZ_ + double(height) / (2.0 * z);
 
-	for (int py = 0; py < height; ++py) {
-		const int blockZ = int(std::floor(startZ + double(py) / z));
-		const int chunkZ = floorDiv(blockZ, 16);
-		const size_t columnZ = size_t(floorMod(blockZ, 16)) * 16;
+	const int tx0 = int(std::floor(viewLeft / tileBlocks));
+	const int tx1 = int(std::floor(viewRight / tileBlocks));
+	const int ty0 = int(std::floor(viewTop / tileBlocks));
+	const int ty1 = int(std::floor(viewBottom / tileBlocks));
 
-		QRgb* line = reinterpret_cast<QRgb*>(image.scanLine(py));
-		for (int px = 0; px < width; ++px) {
-			const int blockX = int(std::floor(startX + double(px) / z));
-			const auto surface = chunkMap(floorDiv(blockX, 16), chunkZ);
-			line[px] = surface->colors[columnZ + size_t(floorMod(blockX, 16))];
+	{
+		std::lock_guard<std::mutex> lock(mtx_);
+		if (lod != lastLod_) {
+			requests_.clear();
+			lastLod_ = lod;
+		}
+		workerCx_ = centerX_;
+		workerCz_ = centerZ_;
+		workerLod_ = lod;
+	}
+
+	bool missing = false;
+	for (int ty = ty0; ty <= ty1; ++ty) {
+		for (int tx = tx0; tx <= tx1; ++tx) {
+			const double sx = (double(tx) * tileBlocks - viewLeft) * z;
+			const double sy = (double(ty) * tileBlocks - viewTop) * z;
+			const QRectF target(sx, sy, tileBlocks * z, tileBlocks * z);
+
+			const TilePtr image = tileImage(lod, tx, ty);
+			if (image) {
+				painter.drawImage(target, *image);
+			} else {
+				painter.fillRect(target, QColor(kVoidColor));
+				missing = true;
+			}
 		}
 	}
 
-	painter.drawImage(0, 0, image);
+	if (missing)
+		cv_.notify_all();
 }
 
 void MapViewerWidget::mousePressEvent(QMouseEvent* event)
@@ -207,13 +418,11 @@ void MapViewerWidget::mouseMoveEvent(QMouseEvent* event)
 		return;
 	}
 
-	const int z = std::max(1, zoom_);
-	const int blocksW = width() / z + 2;
-	const int blocksH = height() / z + 2;
-	const double startX = centerX_ - blocksW / 2.0;
-	const double startZ = centerZ_ - blocksH / 2.0;
-	const int blockX = int(std::floor(startX + double(event->pos().x()) / z));
-	const int blockZ = int(std::floor(startZ + double(event->pos().y()) / z));
+	const double z = zoom_;
+	const double viewLeft = centerX_ - double(width()) / (2.0 * z);
+	const double viewTop = centerZ_ - double(height()) / (2.0 * z);
+	const int blockX = int(std::floor(viewLeft + double(event->pos().x()) / z));
+	const int blockZ = int(std::floor(viewTop + double(event->pos().y()) / z));
 	emit hovered(blockX, blockZ);
 }
 
@@ -228,12 +437,7 @@ void MapViewerWidget::wheelEvent(QWheelEvent* event)
 	if (!hasWorld())
 		return;
 
-	const int delta = event->angleDelta().y();
-	int newZoom = zoom_ + (delta > 0 ? 1 : -1);
-	newZoom = std::clamp(newZoom, 1, int(kMaxZoom));
-	if (newZoom == zoom_)
-		return;
-
-	zoom_ = newZoom;
+	const double factor = event->angleDelta().y() > 0 ? 1.2 : 1.0 / 1.2;
+	zoom_ = std::clamp(zoom_ * factor, kMinZoom, kMaxZoom);
 	update();
 }
