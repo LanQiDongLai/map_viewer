@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 // 俯视地表着色，忠实复刻游戏内地图（MapItem）的算法：
 //   1. 每列自上而下找第一个「非 NONE 颜色」的方块（空气/玻璃等无色方块会被跳过）；
@@ -82,6 +83,12 @@ inline ChunkSurface computeChunkSurface(const ChunkBlocks& blocks, uint32_t void
 	for (auto it = blocks.sections.rbegin(); it != blocks.sections.rend(); ++it) {
 		const SectionBlocks& section = it->second;
 		const int baseY = section.y * 16;
+
+		// 预先把 palette 转成基础色索引（每个条目只查一次，避免逐方块构造字符串）。
+		std::vector<uint8_t> paletteColorIndex(section.palette.size());
+		for (size_t i = 0; i < section.palette.size(); ++i)
+			paletteColorIndex[i] = mapColorIndexForBlock(section.palette[i]);
+
 		for (int localY = 15; localY >= 0; --localY) {
 			const size_t row = size_t(localY) * 256;
 			for (int localZ = 0; localZ < 16; ++localZ) {
@@ -93,8 +100,7 @@ inline ChunkSurface computeChunkSurface(const ChunkBlocks& blocks, uint32_t void
 					const uint16_t paletteIndex = section.indices[row + column];
 					if (paletteIndex >= section.palette.size())
 						continue;
-					const std::string& name = section.palette[paletteIndex];
-					const uint8_t colorIndex = mapColorIndexForBlock(name);
+					const uint8_t colorIndex = paletteColorIndex[paletteIndex];
 					if (colorIndex == 0) // NONE：透明，继续向下
 						continue;
 
@@ -102,7 +108,7 @@ inline ChunkSurface computeChunkSurface(const ChunkBlocks& blocks, uint32_t void
 					const int worldY = baseY + localY;
 					baseIndex[column] = colorIndex;
 					topY[column] = worldY;
-					surface.names[column] = name;
+					surface.names[column] = section.palette[paletteIndex];
 					surface.heights[column] = static_cast<int16_t>(worldY);
 				}
 			}

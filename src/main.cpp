@@ -67,9 +67,18 @@ int main(int argc, char* argv[])
 	// 便于无头验证/导出：设置 MCVC_SCREENSHOT=/path/out.png 时，渲染一帧后保存并退出。
 	const char* screenshot = std::getenv("MCVC_SCREENSHOT");
 	if (screenshot && *screenshot) {
-		// 先触发首次绘制并请求瓦片，再等待后台加载（最多 8 秒）。
+		// 可选：MCVC_ZOOM（缩放倍数）、MCVC_CENTER（"x,z" 中心方块坐标）。
+		if (const char* zenv = std::getenv("MCVC_ZOOM"))
+			viewer->setZoom(std::atof(zenv));
+		if (const char* cenv = std::getenv("MCVC_CENTER")) {
+			const QString center = QString::fromUtf8(cenv);
+			const int comma = center.indexOf(',');
+			if (comma > 0)
+				viewer->centerOn(center.left(comma).toInt(), center.mid(comma + 1).toInt());
+		}
+		// 先触发首次绘制并请求区块，再等待后台加载（最多 12 秒）。
 		app.processEvents();
-		for (int i = 0; i < 800 && viewer->pendingTileCount() > 0; ++i) {
+		for (int i = 0; i < 1200 && viewer->pendingChunkCount() > 0; ++i) {
 			app.processEvents();
 			std::this_thread::sleep_for(std::chrono::milliseconds(10));
 		}
