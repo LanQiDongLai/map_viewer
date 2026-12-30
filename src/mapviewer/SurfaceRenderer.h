@@ -168,9 +168,20 @@ inline ChunkSurface computeChunkSurface(const ChunkBlocks& blocks, uint32_t void
 					if (filled[left]) {
 						const int dh = topY[column] - topY[left];
 						if (dh >= 1)
-							modifier = 255;
+							modifier = 255; // 上坡亮
 						else if (dh <= -1)
-							modifier = 180;
+							modifier = 180; // 下坡暗
+					}
+				} else {
+					// 区块最左列没有左邻：改用右邻做反向比较，避免边界列整列恒为
+					// NORMAL 而在区块边界出现突兀的亮线/暗线。
+					const size_t right = size_t(localZ) * 16 + 1;
+					if (filled[right]) {
+						const int dh = topY[column] - topY[right];
+						if (dh >= 1)
+							modifier = 255; // 比右邻高：上坡亮
+						else if (dh <= -1)
+							modifier = 180; // 比右邻低：下坡暗
 					}
 				}
 			}

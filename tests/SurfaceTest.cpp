@@ -230,7 +230,9 @@ void testReliefShading()
 	const mcvc::ChunkSurface surface = compute(nbt);
 	const uint32_t stone = mcvc::surfaceColor("minecraft:stone");
 	check(surface.colors[1] == mcvc::applyBrightness(stone, 255), "上坡列更亮（HIGH）");
-	check(surface.colors[0] == mcvc::applyBrightness(stone, 220), "起始列默认 NORMAL");
+	// 最左列没有左邻，改用右邻反向比较：col0 比 col1 低 -> 下坡暗（LOW），
+	// 不再整列恒为 NORMAL，从而消除区块边界的突兀亮线/暗线。
+	check(surface.colors[0] == mcvc::applyBrightness(stone, 180), "最左列与右邻比较为下坡暗（LOW）");
 }
 
 } // namespace
