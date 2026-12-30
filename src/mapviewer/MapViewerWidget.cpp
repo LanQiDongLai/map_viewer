@@ -4,6 +4,7 @@
 
 #include <QColor>
 #include <QDateTime>
+#include <QLineF>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QWheelEvent>
@@ -469,6 +470,41 @@ void MapViewerWidget::paintEvent(QPaintEvent*)
 
 	if (anyMissing)
 		cv_.notify_all();
+
+	// —— 网格线 ——
+	// 大网格：Region 边界（512 方块）；小网格：区块边界（16 方块）。
+	// 小网格在屏幕间距 < 4px 时自动隐藏，避免缩放太小时糊成一片。
+	if (showGrid_) {
+		const double chunkSpacing = 16.0 * z;
+		const bool drawChunkGrid = chunkSpacing >= 4.0;
+		const auto snap = [](double v) { return std::floor(v) + 0.5; }; // 对齐像素，保证 1px 线清晰
+
+		if (drawChunkGrid) {
+			painter.setPen(QPen(QColor(0, 0, 0, 64), 1.0));
+			for (int cx = cx0; cx <= cx1 + 1; ++cx) {
+				const double sx = snap((double(cx) * 16.0 - viewLeft) * z);
+				painter.drawLine(QLineF(sx, 0.0, sx, double(height)));
+			}
+			for (int cz = cz0; cz <= cz1 + 1; ++cz) {
+				const double sy = snap((double(cz) * 16.0 - viewTop) * z);
+				painter.drawLine(QLineF(0.0, sy, double(width), sy));
+			}
+		}
+
+		const int rx0 = floorDiv(cx0, 32);
+		const int rx1 = floorDiv(cx1, 32);
+		const int rz0 = floorDiv(cz0, 32);
+		const int rz1 = floorDiv(cz1, 32);
+		painter.setPen(QPen(QColor(0, 0, 0, 150), 2.0));
+		for (int rx = rx0; rx <= rx1 + 1; ++rx) {
+			const double sx = snap((double(rx) * 512.0 - viewLeft) * z);
+			painter.drawLine(QLineF(sx, 0.0, sx, double(height)));
+		}
+		for (int rz = rz0; rz <= rz1 + 1; ++rz) {
+			const double sy = snap((double(rz) * 512.0 - viewTop) * z);
+			painter.drawLine(QLineF(0.0, sy, double(width), sy));
+		}
+	}
 
 	// 转圈动画期间持续重绘。
 	if (anyLoading && !spinnerTimer_->isActive())

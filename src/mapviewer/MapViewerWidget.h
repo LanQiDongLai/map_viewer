@@ -49,6 +49,10 @@ public:
 	// 设置最近访问缓存上限（超出且不在视野内时淘汰）。
 	void setMaxChunks(size_t n) { maxChunks_ = n; }
 
+	// 网格线开关（大网格 = Region 边界，小网格 = 区块边界）。
+	bool showGrid() const { return showGrid_; }
+	void setShowGrid(bool on) { showGrid_ = on; update(); }
+
 signals:
 	void hovered(int blockX, int blockZ);
 
@@ -90,6 +94,7 @@ private:
 	double centerZ_ = 0.0;
 	double zoom_ = 2.0;
 	bool dragging_ = false;
+	bool showGrid_ = true;
 	QPoint lastPos_;
 
 	// ---- 并发状态（由 mtx_ 保护）----

@@ -49,6 +49,15 @@ int main(int argc, char* argv[])
 	quitAction->setShortcut(QKeySequence::Quit);
 	QObject::connect(quitAction, &QAction::triggered, &app, &QApplication::quit);
 
+	QMenu* viewMenu = window.menuBar()->addMenu(QStringLiteral("视图(&V)"));
+	QAction* gridAction = viewMenu->addAction(QStringLiteral("显示网格"));
+	gridAction->setCheckable(true);
+	gridAction->setChecked(viewer->showGrid());
+	gridAction->setShortcut(QKeySequence(QStringLiteral("G")));
+	QObject::connect(gridAction, &QAction::toggled, viewer, [viewer](bool on) {
+		viewer->setShowGrid(on);
+	});
+
 	QObject::connect(viewer, &MapViewerWidget::hovered, [viewer, status](int blockX, int blockZ) {
 		if (!viewer->hasWorld())
 			return;
