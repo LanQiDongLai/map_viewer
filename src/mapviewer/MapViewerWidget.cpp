@@ -189,6 +189,16 @@ bool MapViewerWidget::chunkExistsInRegion(int regionX, int regionZ, int localX, 
 	return false;
 }
 
+void MapViewerWidget::rebuildImage(const ChunkEntryPtr& entry)
+{
+	entry->image = std::make_shared<QImage>(kChunkPx, kChunkPx, QImage::Format_RGB32);
+	for (int py = 0; py < kChunkPx; ++py) {
+		QRgb* line = reinterpret_cast<QRgb*>(entry->image->scanLine(py));
+		for (int px = 0; px < kChunkPx; ++px)
+			line[px] = entry->surface->colors[size_t(py) * kChunkPx + size_t(px)];
+	}
+}
+
 MapViewerWidget::ChunkEntryPtr MapViewerWidget::ensureChunk(int chunkX, int chunkZ)
 {
 	const uint64_t key = chunkKey(chunkX, chunkZ);
@@ -241,12 +251,7 @@ MapViewerWidget::ChunkEntryPtr MapViewerWidget::ensureChunk(int chunkX, int chun
 	}
 
 	// 16x16 位图：直接把 ARGB 颜色写进 QImage（Format_RGB32 用 0xFFRRGGBB）。
-	entry->image = std::make_shared<QImage>(kChunkPx, kChunkPx, QImage::Format_RGB32);
-	for (int py = 0; py < kChunkPx; ++py) {
-		QRgb* line = reinterpret_cast<QRgb*>(entry->image->scanLine(py));
-		for (int px = 0; px < kChunkPx; ++px)
-			line[px] = entry->surface->colors[size_t(py) * kChunkPx + size_t(px)];
-	}
+	rebuildImage(entry);
 
 	{
 		std::lock_guard<std::mutex> lock(mtx_);
@@ -257,6 +262,17 @@ MapViewerWidget::ChunkEntryPtr MapViewerWidget::ensureChunk(int chunkX, int chun
 			chunkLru_.push_front(key);
 			return it->second;
 		}
+
+		// 本区块补光：左邻区块已解码，则用其最右列真实高度重算本区块最左列。
+		const auto leftIt = chunkCache_.find(chunkKey(chunkX - 1, chunkZ));
+		if (leftIt != chunkCache_.end()) {
+			std::array<int16_t, 16> leftHeights{};
+			for (int z = 0; z < 16; ++z)
+				leftHeights[size_t(z)] = leftIt->second->surface->heights[size_t(z) * 16 + 15];
+			mcvc::relightLeftBorder(*entry->surface, leftHeights);
+			rebuildImage(entry);
+		}
+
 		chunkCache_[key] = entry;
 		chunkLru_.push_front(key);
 		// 超出上限时从最久未用开始淘汰，但跳过当前视野内的区块（视野优先于上限，
@@ -277,6 +293,21 @@ MapViewerWidget::ChunkEntryPtr MapViewerWidget::ensureChunk(int chunkX, int chun
 			}
 			if (!evicted)
 				break; // 剩余都在视野内，停止淘汰
+		}
+
+		// 右邻补光：右邻区块已解码，则本区块正是它等待的左邻，给它重算最左列。
+		// 复制一份新 surface 改完再替换，避免原地修改已发布给 GUI 的图像。
+		const auto rightIt = chunkCache_.find(chunkKey(chunkX + 1, chunkZ));
+		if (rightIt != chunkCache_.end()) {
+			auto newSurf = std::make_shared<mcvc::ChunkSurface>(*rightIt->second->surface);
+			std::array<int16_t, 16> leftHeights{};
+			for (int z = 0; z < 16; ++z)
+				leftHeights[size_t(z)] = entry->surface->heights[size_t(z) * 16 + 15];
+			mcvc::relightLeftBorder(*newSurf, leftHeights);
+			auto newRight = std::make_shared<ChunkEntry>();
+			newRight->surface = newSurf;
+			rebuildImage(newRight);
+			chunkCache_[chunkKey(chunkX + 1, chunkZ)] = newRight;
 		}
 	}
 	return entry;

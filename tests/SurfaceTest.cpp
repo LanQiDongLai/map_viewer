@@ -230,9 +230,31 @@ void testReliefShading()
 	const mcvc::ChunkSurface surface = compute(nbt);
 	const uint32_t stone = mcvc::surfaceColor("minecraft:stone");
 	check(surface.colors[1] == mcvc::applyBrightness(stone, 255), "上坡列更亮（HIGH）");
-	// 最左列没有左邻，改用右邻反向比较：col0 比 col1 低 -> 下坡暗（LOW），
-	// 不再整列恒为 NORMAL，从而消除区块边界的突兀亮线/暗线。
-	check(surface.colors[0] == mcvc::applyBrightness(stone, 180), "最左列与右邻比较为下坡暗（LOW）");
+	// 最左列的左邻在区块外，单区块计算时先保持 NORMAL，由 relightLeftBorder 跨区块补光。
+	check(surface.colors[0] == mcvc::applyBrightness(stone, 220), "最左列等待左邻时默认 NORMAL");
+}
+
+void testRelightLeftBorder()
+{
+	// col0 石头在 y=0；col1..15 用 y=0 的石头垫满，保证这些列 filled 且高度已知。
+	std::vector<uint16_t> idx(4096, 0);
+	for (int localX = 0; localX < 16; ++localX)
+		idx[size_t(localX)] = 1; // (localX, 0, 0) 石头
+	const std::vector<uint8_t> nbt = makeSectionChunk(0, "minecraft:stone", idx);
+	mcvc::ChunkSurface surface = compute(nbt);
+	const uint32_t stone = mcvc::surfaceColor("minecraft:stone");
+
+	// 左邻（世界 x=-1 那列）高度为 15：本区块最左列 y=0 比左邻低 -> 下坡暗（LOW）。
+	std::array<int16_t, 16> leftHeights{};
+	leftHeights.fill(15);
+	mcvc::relightLeftBorder(surface, leftHeights);
+	check(surface.colors[0] == mcvc::applyBrightness(stone, 180), "左邻更高时最左列为下坡暗（LOW）");
+
+	// 左邻不存在（无可见方块）：最左列保持 NORMAL。
+	std::array<int16_t, 16> none{};
+	none.fill(-32000);
+	mcvc::relightLeftBorder(surface, none);
+	check(surface.colors[0] == mcvc::applyBrightness(stone, 220), "左邻不存在时最左列保持 NORMAL");
 }
 
 } // namespace
@@ -244,6 +266,7 @@ int main()
 	testGlassSkip();
 	testPlantTop();
 	testReliefShading();
+	testRelightLeftBorder();
 
 	if (failures == 0)
 		std::printf("all map_viewer tests passed\n");

@@ -162,7 +162,8 @@ inline ChunkSurface computeChunkSurface(const ChunkBlocks& blocks, uint32_t void
 			water_done:
 				modifier = (depth <= 4) ? 255 : (depth >= 10) ? 180 : 220;
 			} else {
-				// 地形起伏：与左邻列的高度差。
+				// 地形起伏：与左邻列的高度差。最左列（localX=0）的左邻在区块外，
+				// 此处先保持 NORMAL，待跨区块邻居就绪后由 relightLeftBorder 重算。
 				if (localX > 0) {
 					const size_t left = size_t(localZ) * 16 + size_t(localX - 1);
 					if (filled[left]) {
@@ -172,17 +173,6 @@ inline ChunkSurface computeChunkSurface(const ChunkBlocks& blocks, uint32_t void
 						else if (dh <= -1)
 							modifier = 180; // 下坡暗
 					}
-				} else {
-					// 区块最左列没有左邻：改用右邻做反向比较，避免边界列整列恒为
-					// NORMAL 而在区块边界出现突兀的亮线/暗线。
-					const size_t right = size_t(localZ) * 16 + 1;
-					if (filled[right]) {
-						const int dh = topY[column] - topY[right];
-						if (dh >= 1)
-							modifier = 255; // 比右邻高：上坡亮
-						else if (dh <= -1)
-							modifier = 180; // 比右邻低：下坡暗
-					}
 				}
 			}
 
@@ -191,6 +181,32 @@ inline ChunkSurface computeChunkSurface(const ChunkBlocks& blocks, uint32_t void
 	}
 
 	return surface;
+}
+
+// 重算区块最左列（localX=0）的地形起伏明暗，用于跨区块取真实左邻高度。
+// leftHeights[z] = 左邻区块最右列（localX=15）在 localZ=z 处的最高可见方块高度；
+// -32000 表示该列无可见方块（空气/虚空/区块未生成）。
+inline void relightLeftBorder(ChunkSurface& surface, const std::array<int16_t, 16>& leftHeights)
+{
+	for (int localZ = 0; localZ < 16; ++localZ) {
+		const size_t column = size_t(localZ) * 16;
+		const int16_t h = surface.heights[column];
+		if (h == -32000)
+			continue; // 本列无可见方块
+		if (isWaterId(surface.names[column]))
+			continue; // 水的明暗由深度决定，不参与地形起伏
+
+		int modifier = 220; // NORMAL（左邻不存在时保持普通亮度）
+		const int16_t lh = leftHeights[size_t(localZ)];
+		if (lh != -32000) {
+			const int dh = static_cast<int>(h) - static_cast<int>(lh);
+			if (dh >= 1)
+				modifier = 255; // 上坡亮
+			else if (dh <= -1)
+				modifier = 180; // 下坡暗
+		}
+		surface.colors[column] = applyBrightness(surfaceColor(surface.names[column]), modifier);
+	}
 }
 
 } // namespace mcvc

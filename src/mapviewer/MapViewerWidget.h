@@ -81,6 +81,7 @@ private:
 	static std::shared_ptr<mcvc::ChunkSurface> voidSurface();
 	bool chunkExistsInRegion(int regionX, int regionZ, int localX, int localZ);
 	void buildChunkIndex();
+	void rebuildImage(const ChunkEntryPtr& entry);
 
 	// 后台线程。
 	void workerLoop();
